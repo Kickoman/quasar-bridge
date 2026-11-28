@@ -253,6 +253,11 @@ if [ "$configure" = true ]; then
   model=
   # A different provider or API must not inherit the previous compatibility profile.
   chat_parameters='{}'
+  case "$api:${base%/}" in
+   chat_completions:https://api.deepseek.com|chat_completions:https://api.deepseek.com/v1)
+    chat_parameters='{"reasoning_effort":"none","chat_template_kwargs":null}'
+    ;;
+  esac
   save_configuration
   if ! choose_model; then
    ask 'Ввести настройки подключения заново? [Y/n]'

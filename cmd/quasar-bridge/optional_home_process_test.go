@@ -50,6 +50,7 @@ func TestHybridWithoutHomeProcess(t *testing.T) {
 		{"route", `"route":"yandex"`, 0},
 		{"query", "Ответ модели", 1},
 		{"server", "", 0},
+		{"server-assist", "", 0},
 	} {
 		t.Run(tc.action, func(t *testing.T) {
 			listener, err := net.Listen("tcp", "localhost:0")
@@ -71,9 +72,15 @@ func TestHybridWithoutHomeProcess(t *testing.T) {
 					child.Env = append(child.Env, entry)
 				}
 			}
-			child.Env = append(child.Env, "QUASAR_HOME_MCP_URL=", "QUASAR_NO_HOME_CHILD="+tc.action, "QUASAR_NO_HOME_CONFIG="+path)
+			action := tc.action
+			directAssist := action == "server-assist"
+			if directAssist {
+				action = "server"
+				child.Env = append(child.Env, "QUASAR_HOME_ASSIST_URL="+api.URL, "QUASAR_HOME_ASSIST_TOKEN=fixture")
+			}
+			child.Env = append(child.Env, "QUASAR_HOME_MCP_URL=", "QUASAR_NO_HOME_CHILD="+action, "QUASAR_NO_HOME_CONFIG="+path)
 			before := calls.Load()
-			if tc.action != "server" {
+			if action != "server" {
 				output, err := child.CombinedOutput()
 				if err != nil || !strings.Contains(string(output), tc.want) {
 					t.Fatalf("diagnostic failed: %v\n%s", err, output)
@@ -93,7 +100,7 @@ func TestHybridWithoutHomeProcess(t *testing.T) {
 						}
 						decodeErr := json.UnmarshalRead(r.Body, &state)
 						r.Body.Close()
-						if decodeErr != nil || state.Mode != "hybrid" || state.Home == nil || *state.Home {
+						if decodeErr != nil || state.Mode != "hybrid" || state.Home == nil || *state.Home != directAssist {
 							t.Fatalf("wrong backend state: %+v %v", state, decodeErr)
 						}
 						break

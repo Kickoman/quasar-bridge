@@ -9,6 +9,16 @@ import (
 	"quasarbridge/internal/llm"
 )
 
+func directHomeText(text string) string {
+	text = strings.Join(strings.Fields(text), " ")
+	for _, prefix := range []string{"алиса", "умный дом"} {
+		if rest, ok := cutModelPrefix(text, prefix); ok {
+			text = trimModelSeparator(rest)
+		}
+	}
+	return text
+}
+
 // modelMessages keeps model addresses out of subsequent turns too, without
 // changing the original dialogue or assistant/tool content.
 func (e *Engine) modelMessages(messages []llm.Message) []llm.Message {

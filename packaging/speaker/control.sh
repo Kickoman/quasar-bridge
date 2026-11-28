@@ -80,9 +80,16 @@ case "$action" in
   trap 'firmware_restore' EXIT
   trap 'exit 1' HUP INT TERM
   firmware_writable
+ set --
+ if [ "$action" = apply ]; then
+  snapshot=$(wget -q -T 2 -t 1 -O - "$health") || fail 'Bridge health is unavailable.'
+  if printf '%s\n' "$snapshot" | grep -q '"quasar_sync_enabled":true'; then
+   set -- -speaker-sync-relay
+  fi
+ fi
   "$package/bin/quasar-bridge" -speaker-endpoint "$action" \
    -speaker-config "${QUASAR_DEVICE_CONFIG:-/system/vendor/quasar/quasar.cfg}" \
-   -speaker-backup "$state/endpoint-backup.json"
+   -speaker-backup "$state/endpoint-backup.json" "$@"
   firmware_restore
   trap - EXIT HUP INT TERM
   echo 'Endpoint saved. Reboot the speaker to apply it.'

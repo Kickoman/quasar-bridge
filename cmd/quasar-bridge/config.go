@@ -14,6 +14,7 @@ import (
 	"quasarbridge/internal/bridge"
 	"quasarbridge/internal/chatgpt"
 	"quasarbridge/internal/dialogue"
+	"quasarbridge/internal/home"
 	"quasarbridge/internal/journal"
 	"quasarbridge/internal/llm"
 )
@@ -30,6 +31,7 @@ type diagnosticsConfig struct {
 }
 
 type config struct {
+	SyncRelay          bool                 `json:"-"`
 	AirPlay            airPlayConfig        `json:"airplay"`
 	Diagnostics        diagnosticsConfig    `json:"diagnostics"`
 	DialogueContext    dialogue.Config      `json:"dialogue_context"`
@@ -74,9 +76,19 @@ func readConfigForCommand(path string, modelOptional bool) (config, error) {
 
 func parseConfig(raw []byte, modelOptional bool) (config, error) {
 	cfg := config{Diagnostics: diagnosticsConfig{Port: 2704}, DialogueContext: dialogue.DefaultConfig(), Routing: bridge.DefaultRoutingConfig(), ConversationLog: journal.DefaultConfig(), AssistantTools: assistant.DefaultConfig(), LocalProgress: progressConfig{AfterMS: 2000, IntervalMS: 4000}, LLMAPI: "chat_completions", LLMMaxOutputTokens: 4096, ListenAfterReply: true, LLMStripPrefixes: bridge.DefaultStripPrefixes(), LLMTTSMarkup: true}
+	if endpoint := os.Getenv("QUASAR_HOME_ASSIST_URL"); endpoint != "" {
+		if os.Getenv("QUASAR_HOME_MCP_URL") != "" {
+			return cfg, errors.New("configure only one Home Assistant backend")
+		}
+		if _, err := home.NewAssist(endpoint, os.Getenv("QUASAR_HOME_ASSIST_TOKEN")); err != nil {
+			return cfg, err
+		}
+		cfg.Routing = bridge.DirectHomeRoutingConfig()
+	}
 	if json.Unmarshal(raw, &cfg, json.RejectUnknownMembers(true)) != nil {
 		return cfg, errors.New("invalid configuration JSON")
 	}
+	cfg.SyncRelay = os.Getenv("QUASAR_SYNC_RELAY") == "1"
 	for name, target := range map[string]*string{
 		"QUASAR_LISTEN": &cfg.Listen, "QUASAR_UPSTREAM": &cfg.Upstream,
 		"QUASAR_TLS_CERT": &cfg.TLSCert, "QUASAR_TLS_KEY": &cfg.TLSKey,

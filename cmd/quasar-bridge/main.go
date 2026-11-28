@@ -28,6 +28,7 @@ import (
 	"quasarbridge/internal/home"
 	"quasarbridge/internal/journal"
 	"quasarbridge/internal/llm"
+	"quasarbridge/internal/quasarsync"
 	"quasarbridge/internal/update"
 	"quasarbridge/internal/wire"
 	"quasarbridge/internal/yandex"
@@ -49,13 +50,14 @@ func main() {
 	speakerConfig := flag.String("speaker-config", "/system/vendor/quasar/quasar.cfg", "firmware configuration path")
 	speakerBackup := flag.String("speaker-backup", "/data/opt/quasar-bridge/endpoint-backup.json", "persistent endpoint backup")
 	speakerURL := flag.String("speaker-url", "ws://127.0.0.1:8443/uni.ws", "on-device bridge URL")
+	speakerSync := flag.Bool("speaker-sync-relay", false, "also apply the on-device Quasar sync relay")
 	flag.Parse()
 	if *version {
 		fmt.Println(update.Version)
 		return
 	}
 	if *speakerAction != "" {
-		if err := setSpeakerEndpoint(*speakerConfig, *speakerBackup, *speakerURL, *speakerAction); err != nil {
+		if err := setSpeakerEndpoint(*speakerConfig, *speakerBackup, *speakerURL, *speakerAction, *speakerSync); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -263,6 +265,16 @@ func main() {
 	}
 	var musicQueue *assistant.MusicQueue
 	var hc *home.Controller
+	var assist *home.Assist
+	if endpoint := os.Getenv("QUASAR_HOME_ASSIST_URL"); endpoint != "" {
+		assist, err = home.NewAssist(endpoint, os.Getenv("QUASAR_HOME_ASSIST_TOKEN"))
+		if err != nil {
+			slog.Error("Home Assistant configuration rejected", "error", err)
+			os.Exit(1)
+		}
+		engine.Home = assist
+		engine.DirectHome = true
+	}
 	if endpoint := os.Getenv("QUASAR_HOME_MCP_URL"); endpoint != "" {
 		hc = &home.Controller{Tools: &home.MCP{URL: endpoint}, Planner: lc}
 		engine.Home = hc
@@ -318,11 +330,27 @@ func main() {
 			return
 		}
 		if *check {
+			var assistErr error
+			if assist != nil {
+				assistErr = assist.Check(ctx)
+				if assistErr != nil {
+					slog.Error("Home Assistant check failed", "error", assistErr)
+				} else {
+					fmt.Println("Home Assistant: Assist API ok")
+				}
+			}
 			_, err := lc.Complete(ctx, []llm.Message{{Role: "user", Content: "Ответь одним словом: связь"}}, false)
 			if err != nil {
 				slog.Error("LLM check failed", "error", err)
 				writeLLMProviderError(os.Stderr, err)
 				os.Exit(1)
+			}
+			if assist != nil {
+				fmt.Println("LLM: ok")
+				if assistErr != nil {
+					os.Exit(1)
+				}
+				return
 			}
 			if hc == nil {
 				fmt.Println("LLM: ok; Home Assistant: disabled")
@@ -395,10 +423,31 @@ func main() {
 		}
 	}
 	startedAt := time.Now()
+	var syncRelay *quasarsync.Relay
+	if cfg.SyncRelay {
+		listener, err := net.Listen("tcp4", quasarsync.Address)
+		if err != nil {
+			slog.Error("quasar_sync_listener_failed", "error", err)
+			os.Exit(1)
+		}
+		syncRelay = quasarsync.New()
+		syncServer := &http.Server{Handler: syncRelay, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second}
+		defer syncServer.Close()
+		go func() {
+			if err := syncServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				slog.Error("quasar_sync_listener_failed", "error", err)
+				stop()
+			}
+		}()
+	}
 	var panel *diagnosticsListener
 	status := func() map[string]any {
 		state := engine.RoutingStatus()
-		return map[string]any{"status": "ok", "mode": cfg.Mode, "airplay": airPlayHealth(airPlay), "client_frames": clientCount.Load(), "server_frames": serverCount.Load(), "routing_revision": state.Revision, "routing_rules": state.ActiveRules, "routing_classifier_enabled": state.ClassifierEnabled, "routing_default_route": state.DefaultRoute, "conversation_log_enabled": logs.Enabled(), "conversation_log_failures": logs.Failures(), "assistant_tools_enabled": cfg.AssistantTools.Enabled, "dialogue_context_enabled": cfg.DialogueContext.Enabled && cfg.Mode == "hybrid", "home_assistant_enabled": hc != nil && cfg.Mode == "hybrid", "mcp_servers_configured": mcpConfigured, "music_playback_enabled": musicQueue != nil, "speaker_subscriptions": subscriptions.Snapshot()}
+		result := map[string]any{"status": "ok", "mode": cfg.Mode, "airplay": airPlayHealth(airPlay), "client_frames": clientCount.Load(), "server_frames": serverCount.Load(), "routing_revision": state.Revision, "routing_rules": state.ActiveRules, "routing_classifier_enabled": state.ClassifierEnabled, "routing_default_route": state.DefaultRoute, "conversation_log_enabled": logs.Enabled(), "conversation_log_failures": logs.Failures(), "assistant_tools_enabled": cfg.AssistantTools.Enabled, "dialogue_context_enabled": cfg.DialogueContext.Enabled && cfg.Mode == "hybrid", "home_assistant_enabled": engine.Home != nil && cfg.Mode == "hybrid", "mcp_servers_configured": mcpConfigured, "music_playback_enabled": musicQueue != nil, "speaker_subscriptions": subscriptions.Snapshot(), "quasar_sync_enabled": syncRelay != nil}
+		if syncRelay != nil {
+			result["quasar_sync_rewrites"] = syncRelay.Updated()
+		}
+		return result
 	}
 	localSpeaker := readSpeakerInfo(*speakerConfig, "/proc/cmdline")
 	panelStatus := func() map[string]any {

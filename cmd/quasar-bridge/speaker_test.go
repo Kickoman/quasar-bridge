@@ -16,10 +16,10 @@ func TestSpeakerEndpointPreservesOtherConfigAndRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	local := "ws://127.0.0.1:8443/uni.ws"
-	if err := setSpeakerEndpoint(cfg, backup, local, "apply"); err != nil {
+	if err := setSpeakerEndpoint(cfg, backup, local, "apply", false); err != nil {
 		t.Fatal(err)
 	}
-	if err := setSpeakerEndpoint(cfg, backup, local, "apply"); err != nil {
+	if err := setSpeakerEndpoint(cfg, backup, local, "apply", false); err != nil {
 		t.Fatal(err)
 	}
 	data, _ := os.ReadFile(cfg)
@@ -29,7 +29,7 @@ func TestSpeakerEndpointPreservesOtherConfigAndRollback(t *testing.T) {
 	// An unrelated firmware/config update must survive rollback.
 	data = []byte(strings.Replace(string(data), `"other":3`, `"other":4`, 1))
 	os.WriteFile(cfg, data, 0644)
-	if err := setSpeakerEndpoint(cfg, backup, local, "rollback"); err != nil {
+	if err := setSpeakerEndpoint(cfg, backup, local, "rollback", false); err != nil {
 		t.Fatal(err)
 	}
 	data, _ = os.ReadFile(cfg)
@@ -49,13 +49,13 @@ func TestSpeakerEndpointRejectsExternalQUICChange(t *testing.T) {
 			if err := os.WriteFile(cfg, []byte(original), 0644); err != nil {
 				t.Fatal(err)
 			}
-			if err := setSpeakerEndpoint(cfg, backup, local, "apply"); err != nil {
+			if err := setSpeakerEndpoint(cfg, backup, local, "apply", false); err != nil {
 				t.Fatal(err)
 			}
 			raw, _ := os.ReadFile(cfg)
 			raw = []byte(strings.Replace(string(raw), `"uniProxyQuicUrl":""`, `"uniProxyQuicUrl":"quic://changed.example.invalid"`, 1))
 			os.WriteFile(cfg, raw, 0644)
-			if setSpeakerEndpoint(cfg, backup, local, action) == nil {
+			if setSpeakerEndpoint(cfg, backup, local, action, false) == nil {
 				t.Fatal("external QUIC change overwritten")
 			}
 			after, _ := os.ReadFile(cfg)
@@ -63,5 +63,31 @@ func TestSpeakerEndpointRejectsExternalQUICChange(t *testing.T) {
 				t.Fatal("config mutated on rejection")
 			}
 		})
+	}
+}
+
+func TestSpeakerSyncRelayRestoresCloudBackend(t *testing.T) {
+	dir := t.TempDir()
+	cfg, backup := filepath.Join(dir, "quasar.cfg"), filepath.Join(dir, "backup.json")
+	local := "ws://127.0.0.1:8443/uni.ws"
+	original := `{"aliced":{"uniProxyUrl":"wss://voice.example/uni.ws","uniProxyQuicUrl":"quic.example"},"common":{"backendUrl":"https://quasar.yandex.net","deviceType":"mini2"}}`
+	if err := os.WriteFile(cfg, []byte(original), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := setSpeakerEndpoint(cfg, backup, local, "apply", true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	applied, _ := os.ReadFile(cfg)
+	if !strings.Contains(string(applied), `"backendUrl":"http://127.0.0.1:18794"`) {
+		t.Fatal("speaker still syncs directly")
+	}
+	if err := setSpeakerEndpoint(cfg, backup, local, "rollback", false); err != nil {
+		t.Fatal(err)
+	}
+	restored, _ := os.ReadFile(cfg)
+	if !sameEndpoint(restored, []byte(original)) {
+		t.Fatalf("rollback changed original: %s", restored)
 	}
 }

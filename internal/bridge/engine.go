@@ -42,6 +42,7 @@ type Engine struct {
 	LLM           Completer
 	Assistant     Completer
 	Home          HomeHandler
+	DirectHome    bool
 	Playback      PlaybackController
 	Music         MusicStarter
 	Dialogue      *dialogue.Store
@@ -99,7 +100,7 @@ func (e *Engine) ResolveDecision(ctx context.Context, text string, decision Rout
 		}
 		return Resolution{Route: "llm", Answer: "Начинаем новый разговор."}, nil
 	}
-	if (route != "llm" && route != "home") || (snapshot.Route != "" && snapshot.Route != route) {
+	if (route != "llm" && (route != "home" || e.DirectHome)) || (snapshot.Route != "" && snapshot.Route != route) {
 		if !e.dialogue().Clear(ctx, ticket) {
 			return Resolution{Route: route}, context.Canceled
 		}
@@ -181,6 +182,14 @@ func (e *Engine) ResolveDecision(ctx context.Context, text string, decision Rout
 		if e.Home == nil {
 			return Resolution{Route: "yandex"}, nil
 		}
+		if e.DirectHome {
+			answer, err := e.Home.Handle(ctx, directHomeText(text))
+			if !e.dialogue().Current(ctx, ticket) {
+				return result, context.Canceled
+			}
+			result.Answer = answer
+			return result, err
+		}
 		question := e.stripModelPrefix(text)
 		var answer string
 		var err error
@@ -229,6 +238,7 @@ func (e *Engine) Fallback(ctx context.Context, text string) (Resolution, error) 
 	private := snapshot.PrivateHistory
 	var answer string
 	var err error
+	ctx = llm.WithUsagePurpose(ctx, "answer")
 	if contextual, ok := answerer.(interface {
 		CompleteDialogue(context.Context, []llm.Message, bool) (string, bool, error)
 	}); ok {
@@ -351,16 +361,18 @@ func (e *Engine) Decide(ctx context.Context, text string) (decision RouteDecisio
 	classCtx, cancel := context.WithTimeout(ctx, time.Duration(p.classifier.TimeoutMS)*time.Millisecond)
 	defer cancel()
 	messages := []llm.Message{{Role: "system", Content: p.classifier.Prompt}}
-	messages = append(messages, snapshot.Messages...)
+	if !e.DirectHome {
+		messages = append(messages, snapshot.Messages...)
+	}
 	messages = append(messages, llm.Message{Role: "user", Content: text})
-	answer, err := e.LLM.Complete(classCtx, messages, true)
+	answer, err := e.LLM.Complete(llm.WithUsagePurpose(classCtx, "classification"), messages, true)
 	if err != nil {
 		return failed
 	}
 	var choice struct {
 		Route string `json:"route"`
 	}
-	if json.Unmarshal([]byte(answer), &choice) != nil || !directRoute(choice.Route) {
+	if json.Unmarshal([]byte(answer), &choice) != nil || !directRoute(choice.Route) || (e.DirectHome && choice.Route == "home") {
 		return failed
 	}
 	return RouteDecision{Route: choice.Route, Source: "classifier"}

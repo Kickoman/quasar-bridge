@@ -9,17 +9,20 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+
+	"quasarbridge/internal/quasarsync"
 )
 
 type speakerBackup struct {
-	Config string         `json:"config"`
-	Local  string         `json:"local"`
-	URL    jsontext.Value `json:"url"`
-	QUIC   jsontext.Value `json:"quic,omitempty"`
+	Config       string         `json:"config"`
+	Local        string         `json:"local"`
+	URL          jsontext.Value `json:"url"`
+	QUIC         jsontext.Value `json:"quic,omitempty"`
+	Backend      jsontext.Value `json:"backend,omitempty"`
+	LocalBackend string         `json:"local_backend,omitempty"`
 }
 
-// Patch only the two endpoints. All firmware-specific members remain intact.
-func setSpeakerEndpoint(path, backupPath, local, action string) error {
+func setSpeakerEndpoint(path, backupPath, local, action string, syncRelay bool) error {
 	if action != "apply" && action != "rollback" {
 		return errors.New("speaker-endpoint must be apply or rollback")
 	}
@@ -54,11 +57,32 @@ func setSpeakerEndpoint(path, backupPath, local, action string) error {
 	} else if !errors.Is(readErr, os.ErrNotExist) {
 		return errors.New("cannot read endpoint backup")
 	}
+	var common map[string]jsontext.Value
+	var relayURL jsontext.Value
+	if syncRelay || saved.LocalBackend != "" {
+		if json.Unmarshal(doc["common"], &common) != nil || common == nil || common["backendUrl"] == nil {
+			return errors.New("missing original Quasar sync endpoint")
+		}
+		relayURL, _ = json.Marshal(quasarsync.URL)
+		if saved.LocalBackend != "" && (saved.LocalBackend != quasarsync.URL || saved.Backend == nil) {
+			return errors.New("invalid Quasar sync endpoint backup")
+		}
+	}
 	if action == "apply" {
+		if readErr == nil && (saved.LocalBackend != "") != syncRelay {
+			return errors.New("Quasar sync setting changed; roll back before reapplying")
+		}
 		if readErr != nil {
 			saved = speakerBackup{Config: path, Local: local, URL: alice["uniProxyUrl"], QUIC: alice["uniProxyQuicUrl"]}
 			if saved.URL == nil {
 				return errors.New("missing original endpoint")
+			}
+			if syncRelay {
+				if !sameEndpoint(common["backendUrl"], jsontext.Value(`"https://quasar.yandex.net"`)) {
+					return errors.New("Quasar sync relay requires the stock Yandex backend")
+				}
+				saved.Backend = common["backendUrl"]
+				saved.LocalBackend = quasarsync.URL
 			}
 			data, _ := json.Marshal(saved)
 			if err := os.MkdirAll(filepath.Dir(backupPath), 0700); err != nil {
@@ -77,22 +101,28 @@ func setSpeakerEndpoint(path, backupPath, local, action string) error {
 				return errors.New("cannot save endpoint backup")
 			}
 		} else {
-			expectedURL, expectedQUIC := saved.URL, saved.QUIC
+			expectedURL, expectedQUIC, expectedBackend := saved.URL, saved.QUIC, saved.Backend
 			if current == local {
 				expectedURL, _ = json.Marshal(local)
 				expectedQUIC = jsontext.Value(`""`)
+				expectedBackend = relayURL
 			}
-			if !sameEndpoint(alice["uniProxyUrl"], expectedURL) || !sameEndpoint(alice["uniProxyQuicUrl"], expectedQUIC) {
+			if !sameEndpoint(alice["uniProxyUrl"], expectedURL) || !sameEndpoint(alice["uniProxyQuicUrl"], expectedQUIC) ||
+				(syncRelay && !sameEndpoint(common["backendUrl"], expectedBackend)) {
 				return errors.New("speaker endpoints changed externally; inspect the saved backup")
 			}
 		}
 		alice["uniProxyUrl"], _ = json.Marshal(local)
 		alice["uniProxyQuicUrl"] = jsontext.Value(`""`)
+		if syncRelay {
+			common["backendUrl"] = relayURL
+		}
 	} else {
 		if readErr != nil {
 			return errors.New("no endpoint backup")
 		}
-		if current != local || !sameEndpoint(alice["uniProxyQuicUrl"], jsontext.Value(`""`)) {
+		if current != local || !sameEndpoint(alice["uniProxyQuicUrl"], jsontext.Value(`""`)) ||
+			(saved.LocalBackend != "" && !sameEndpoint(common["backendUrl"], relayURL)) {
 			return errors.New("speaker endpoints changed externally; refusing rollback")
 		}
 		alice["uniProxyUrl"] = saved.URL
@@ -101,8 +131,14 @@ func setSpeakerEndpoint(path, backupPath, local, action string) error {
 		} else {
 			delete(alice, "uniProxyQuicUrl")
 		}
+		if saved.LocalBackend != "" {
+			common["backendUrl"] = saved.Backend
+		}
 	}
 	doc["aliced"], _ = json.Marshal(alice)
+	if common != nil {
+		doc["common"], _ = json.Marshal(common)
+	}
 	data, err := json.Marshal(doc)
 	if err != nil {
 		return err

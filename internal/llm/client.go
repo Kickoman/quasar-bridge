@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -62,6 +63,12 @@ type Client struct {
 	AccessToken func(context.Context) (string, error)
 	// SubscriptionModel resolves the running Bridge's selection for each new ChatGPT request.
 	SubscriptionModel func() string
+}
+
+type usagePurposeKey struct{}
+
+func WithUsagePurpose(ctx context.Context, purpose string) context.Context {
+	return context.WithValue(ctx, usagePurposeKey{}, purpose)
 }
 
 var serviceMarkup = regexp.MustCompile(`(?i)(?:</?[|｜]|<\s*/?\s*(?:[\w.-]+:)?(?:(?:tool_calls?|function_calls?|tool_responses?|tool_results?|think(?:ing)?|analysis|reasoning(?:_content)?)\b|(?:function|parameter|invoke)(?:\s*=|\s+|\s*>|$)))`)
@@ -181,9 +188,20 @@ func (c *Client) chatCompletions(ctx context.Context, messages []Message, struct
 			Message      Message `json:"message"`
 			FinishReason string  `json:"finish_reason"`
 		} `json:"choices"`
+		Usage *struct {
+			Prompt     int `json:"prompt_tokens"`
+			Completion int `json:"completion_tokens"`
+			CacheHit   int `json:"prompt_cache_hit_tokens"`
+			CacheMiss  int `json:"prompt_cache_miss_tokens"`
+		} `json:"usage"`
 	}
 	if err := json.Unmarshal(data, &result); err != nil {
 		return Message{}, errors.New("invalid LLM response")
+	}
+	if purpose, _ := ctx.Value(usagePurposeKey{}).(string); purpose != "" && result.Usage != nil {
+		slog.Info("llm_token_usage", "purpose", purpose, "model", c.Model,
+			"prompt_tokens", result.Usage.Prompt, "completion_tokens", result.Usage.Completion,
+			"prompt_cache_hit_tokens", result.Usage.CacheHit, "prompt_cache_miss_tokens", result.Usage.CacheMiss)
 	}
 	if len(result.Choices) == 0 || (strings.TrimSpace(result.Choices[0].Message.Content) == "" && len(result.Choices[0].Message.ToolCalls) == 0) {
 		return Message{}, errors.New("LLM returned no answer")

@@ -19,6 +19,59 @@ type homeFunc func(context.Context, string) (string, error)
 
 func (f homeFunc) Handle(ctx context.Context, s string) (string, error) { return f(ctx, s) }
 
+func TestDirectHomeFirstAndClassifierCanBeDisabled(t *testing.T) {
+	ctx := t.Context()
+	classifications := 0
+	engine := &Engine{
+		DirectHome: true,
+		Home: homeFunc(func(_ context.Context, text string) (string, error) {
+			if text != "Включи свет в кабинете" {
+				t.Fatalf("unexpected HA input %q", text)
+			}
+			return "Готово", nil
+		}),
+		StripPrefixes: DefaultStripPrefixes(),
+		LLM: completionFunc(func(_ context.Context, messages []llm.Message, structured bool) (string, error) {
+			if !structured || len(messages) != 2 || strings.Contains(messages[1].Content, "кабинете") {
+				t.Fatalf("unexpected classifier input: %v", messages)
+			}
+			classifications++
+			if classifications == 1 {
+				return `{"route":"home"}`, nil
+			}
+			return "", errors.New("unavailable")
+		}),
+	}
+	cfg := DirectHomeRoutingConfig()
+	if err := engine.SetRouting(cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{"Включи свет в кабинете", "Алиса, умный дом: Включи свет в кабинете"} {
+		result, err := engine.Resolve(ctx, text)
+		if err != nil || result.Route != "home" || result.Answer != "Готово" || classifications != 0 {
+			t.Fatalf("home result=%+v, error=%v, classifications=%d", result, err, classifications)
+		}
+	}
+	for range 2 {
+		d := engine.Decide(ctx, "Сколько столиц у ЮАР?")
+		if d.Route != "yandex" || d.Source != "classifier_error" {
+			t.Fatalf("expected classifier fallback, got %+v", d)
+		}
+	}
+	cfg.Classifier.Enabled = new(false)
+	if err := engine.SetRouting(cfg); err != nil {
+		t.Fatal(err)
+	}
+	for text, want := range map[string]string{
+		"Включи свет в кабинете": "home", "спроси нейросеть, как включить свет": "llm",
+		"Поставь таймер": "yandex", "Сколько столиц у ЮАР?": "yandex", "как включить свет": "yandex",
+	} {
+		if d := engine.Decide(ctx, text); d.Route != want || classifications != 2 {
+			t.Fatalf("rules-only route for %q = %+v, classifications=%d", text, d, classifications)
+		}
+	}
+}
+
 func TestEngineRoutesHomeComplexAndYandexWithoutDuplicateBackend(t *testing.T) {
 	for _, tc := range []struct{ text, route string }{{"Включи свет в кабинете", "home"}, {"Напиши код сортировки на Go", "llm"}, {"Какая завтра погода", "yandex"}} {
 		t.Run(tc.route, func(t *testing.T) {

@@ -1,8 +1,10 @@
 package llm
 
 import (
+	"bytes"
 	"encoding/json/v2"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -10,6 +12,29 @@ import (
 	"strings"
 	"testing"
 )
+
+func TestChatUsageLogsPurposeAndCounts(t *testing.T) {
+	var logged bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logged, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	client := endpointTestClient(t, "", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"answer-text"},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"prompt_cache_hit_tokens":96,"prompt_cache_miss_tokens":24,"completion_tokens":9}}`))
+	})
+	ctx := WithUsagePurpose(t.Context(), "classification")
+	if _, err := client.Complete(ctx, []Message{{Role: "user", Content: "private-text"}}, false); err != nil {
+		t.Fatal(err)
+	}
+	var event map[string]any
+	if err := json.Unmarshal(logged.Bytes(), &event); err != nil {
+		t.Fatal(err)
+	}
+	if event["msg"] != "llm_token_usage" || event["purpose"] != "classification" ||
+		event["prompt_cache_hit_tokens"] != float64(96) || event["prompt_cache_miss_tokens"] != float64(24) ||
+		event["completion_tokens"] != float64(9) || strings.Contains(logged.String(), "text") {
+		t.Fatalf("unexpected usage event: %s", logged.String())
+	}
+}
 
 // Route the configured endpoint through loopback without any external request.
 func endpointTestClient(t *testing.T, endpoint string, handler http.HandlerFunc) Client {
